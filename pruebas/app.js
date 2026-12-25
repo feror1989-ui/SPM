@@ -65,8 +65,26 @@ function normCluster(c) {
   const m = s.match(/^([A-Z]+)0*(\d+)([A-Z]*)$/);
   return m ? m[1] + pad2(m[2]) + m[3] : s;
 }
-// "GIRASOL-H0712" y "GIRASOL H0712" son el mismo pozo
-const wellKey = p => String(p ?? '').toUpperCase().replace(/[^A-Z0-9Ñ]/g, '');
+// Quita el "ST" que va justo antes del número del pozo: "MORICHE-BC-ST10" → "MORICHE-BC-10".
+// No lo quita si "ST" es el propio cluster ("MORICHE-ST-10") ni si va después del número ("BC-10ST").
+function quitarST(pozo, cluster, campo) {
+  const s = String(pozo ?? '').trim().replace(/\s+/g, ' ');
+  const cl = normCluster(cluster);
+  if (/^ST\d*$/.test(cl)) return s;
+  const solo = x => String(x ?? '').toUpperCase().replace(/[^A-Z0-9Ñ]/g, '');
+  const m = s.match(/^(.*[^A-Z0-9Ñ])ST[\s\-_.]*(\d+[^\d]*)$/i);
+  if (m) {
+    const antes = solo(m[1]);
+    return !antes || antes === solo(campo) ? s : m[1] + m[2];
+  }
+  // "BCST10" pegado: solo si lo que va antes del "ST" es exactamente el cluster de la fila
+  const g = s.match(/^(.*?)([A-Z0-9Ñ@]+)ST[\s\-_.]*(\d+[^\d]*)$/i);
+  return g && cl && normCluster(g[2]) === cl ? g[1] + g[2] + '-' + g[3] : s;
+}
+// Clave para comparar pozos: ignora guiones, espacios, el "ST" y los ceros a la izquierda.
+// "GIRASOL-H0712" = "GIRASOL H0712", "AW-04" = "AW-4", "BC-ST10" = "BC-10"
+const wellKey = (p, cluster, campo) => quitarST(p, cluster, campo).toUpperCase()
+  .replace(/\d+/g, n => +n < 100 ? pad2(+n) : n).replace(/[^A-Z0-9Ñ]/g, '');
 
 function campoDesdeArchivo(nombre, primerPozo) {
   const m = nombre.match(/CAMPO\s+(.+?)\.xls/i);
@@ -150,7 +168,8 @@ function procesar() {
       t.cluster = raw ? normCluster(raw) : 'SIN CLUSTER';
       if (!raw) alerta(t, 'Sin cluster', 'La prueba no tiene cluster; se agrupó en "SIN CLUSTER".');
       else if (t.cluster !== raw.toUpperCase()) mapCluster.set(a.campo + '|' + raw + '→' + t.cluster, { campo: a.campo, archivo: f.archivo, raw, nuevo: t.cluster });
-      t.key = a.campo + '|' + wellKey(f.pozo);
+      t.key = a.campo + '|' + wellKey(f.pozo, raw, a.campo);
+      t.pozoLimpio = quitarST(f.pozo, raw, a.campo);
       if (!nombresPozo.has(t.key)) nombresPozo.set(t.key, new Set());
       nombresPozo.get(t.key).add(f.pozo);
       const v = norm(f.valida);
@@ -207,8 +226,22 @@ function procesar() {
     const clusters = new Set(ts.map(t => t.cluster));
     if (clusters.size > 1) alerts.push({ campo: ult.campo, archivo: '', fila: '', pozo: ult.pozo, tipo: 'Pozo en varios clusters', detalle: `Aparece en ${[...clusters].join(', ')}; se usa el más reciente (${ult.cluster}).` });
     const ciclos = ts.map(t => t.ciclo).filter(c => c != null);
+    // Nombre a mostrar: sin "ST", en la forma más usada (si empatan, la más reciente)
+    const usos = new Map();
+    for (const t of ts) usos.set(t.pozoLimpio, (usos.get(t.pozoLimpio) || 0) + 1);
+    let pozo = ult.pozoLimpio;
+    for (const [n, c] of usos) if (c > usos.get(pozo)) pozo = n;
+    // Pruebas de nombres distintos que se cruzan en el tiempo: quizá no sean el mismo pozo
+    const conFin = ts.map(t => ({ t, a: t.fAlin || t.fIni, b: t.fFin })).filter(x => x.a && x.b && x.b > x.a);
+    for (let i = 0; i < conFin.length; i++) for (let j = i + 1; j < conFin.length; j++) {
+      const x = conFin[i], y = conFin[j];
+      if (x.t.pozo !== y.t.pozo && x.a < y.b && y.a < x.b) alerts.push({
+        campo: ult.campo, archivo: y.t.archivo, fila: y.t.fila, pozo, tipo: 'Revisar pozo unificado',
+        detalle: `"${x.t.pozo}" (fila ${x.t.fila}) y "${y.t.pozo}" (fila ${y.t.fila}) se unieron, pero sus pruebas se cruzan en fecha y hora; podrían ser pozos distintos o una prueba repetida.`
+      });
+    }
     wells.set(key, {
-      key, campo: ult.campo, pozo: ult.pozo, cluster: ult.cluster, tests: ts,
+      key, campo: ult.campo, pozo, alias: [...nombresPozo.get(key)].join(' '), cluster: ult.cluster, tests: ts,
       ciclo: mean(ciclos), nCiclos: ciclos.length
     });
   }
@@ -402,8 +435,8 @@ const GET_PZ = {
 };
 function renderPozos(r) {
   const multi = r.p.campo === '__all';
-  const q = norm($('#buscar').value), est = $('#f-estado').value;
-  let rows = r.pozos.filter(x => (est === 'todos' || x.estado === est) && (!q || norm(x.pozo + ' ' + x.cluster).includes(q)));
+  const q = norm($('#buscar').value), qKey = /[a-z].*\d/.test(q) ? wellKey(q) : '', est = $('#f-estado').value;
+  let rows = r.pozos.filter(x => (est === 'todos' || x.estado === est) && (!q || norm(x.pozo + ' ' + x.cluster + ' ' + x.w.alias).includes(q) || (qKey && x.w.key.split('|')[1].includes(qKey))));
   rows = state.sort.pozos ? sortRows(rows, state.sort.pozos, GET_PZ) : rows.sort((a, b) => b.dias - a.dias || (b.crudo || 0) - (a.crudo || 0));
   if (!rows.length) { $('#tblPozos').innerHTML = '<p class="vacio">No hay pozos con este filtro.</p>'; return; }
   // Últimos meses a mostrar como "chips" (máx. 8)
